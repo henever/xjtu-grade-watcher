@@ -1,0 +1,27 @@
+services:
+  xjtu-grade-watcher:
+    build:
+      context: .
+      # Use `hybrid` (default, silent headless Playwright fallback + HTTP polling)
+      # or switch to `http` for a tiny zero-browser container.
+      target: hybrid
+    container_name: xjtu-grade-watcher
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    # Lets the container reach a OneBot v11 / NoneBot instance running on the VPS host
+    # via http://host.docker.internal:3000 (or uncomment network_mode: host on Linux).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # network_mode: host
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
