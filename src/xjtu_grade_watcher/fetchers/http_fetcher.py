@@ -269,9 +269,20 @@ class HttpEhallFetcher(GradeFetcher):
     def grade_referer_url(self) -> str:
         return self.grade_index_url
 
-    def _open_session(self, *, load_cookies: bool = True) -> _HttpSession:
+    def _open_session(
+        self,
+        *,
+        load_cookies: bool = True,
+        allowed_domains: tuple[str, ...] | None = None,
+    ) -> _HttpSession:
         host = urlparse(self._settings.ehall_base_url).hostname or "ehall.xjtu.edu.cn"
         cookies = self._cookie_store.load() if load_cookies else []
+        if allowed_domains is not None:
+            cookies = [
+                c
+                for c in cookies
+                if any(dom in str(c.get("domain") or "").lower() for dom in allowed_domains)
+            ]
         return _HttpSession(self._settings.request_timeout_seconds, cookies, host)
 
     def fetch_grades_with_cookies(self) -> FetchResult:
@@ -299,20 +310,54 @@ class HttpEhallFetcher(GradeFetcher):
             active_semester=active_semester,
         )
 
+    def _try_complete_sso_landing(self, session: _HttpSession, landing_url: str) -> bool:
+        """If CAS TGC auto-SSO landed on ehall portal (e.g. `/new/index.html?browser=no`),
+        enter `cjcx`, activate the student role, and persist refreshed cookies."""
+        if _is_login_url(landing_url):
+            return False
+        if "jwapp/sys/cjcx" not in landing_url:
+            app_resp = session.get(self.grade_index_url)
+            if _is_login_url(app_resp.url) or "jwapp/sys/cjcx" not in app_resp.url:
+                return False
+        if not self._activate_cjcx_role(session):
+            return False
+        self._cookie_store.save(session.export_cookies())
+        logger.info("Refreshed ehall session via existing CAS SSO without re-submitting password.")
+        return True
+
+    def _fetch_cas_login_page(
+        self,
+        session: _HttpSession,
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        """Navigate to ehall login and return `(final_url, html, target_form)`."""
+        for entry_url in (self.grade_index_url, f"{self._settings.ehall_base_url}/login"):
+            resp = session.get(entry_url)
+            if self._try_complete_sso_landing(session, resp.url):
+                return resp.url, "", None
+            extractor = _FormExtractor()
+            extractor.feed(resp.text)
+            target_form = next(
+                (f for f in extractor.forms if f["id"] == "fm1"),
+                next((f for f in extractor.forms if "execution" in f["inputs"]), None),
+            )
+            if target_form is not None or _detect_captcha_or_mfa_html(resp.text):
+                return resp.url, resp.text, target_form
+        return resp.url, resp.text, None
+
     def login_and_save_cookies(self) -> None:
         """Pure-HTTP login against live XJTU CAS (RSA `__RSA__` + `/cas/mfa/detect` + `#fm1`)."""
         if not self._settings.username or not self._settings.password:
             raise AuthenticationError("缺少 XJTU_USERNAME 或 XJTU_PASSWORD，无法登录。")
 
         fp_visitor_id = self._cookie_store.get_or_create_fp_visitor_id()
-        # Preserve any previously saved CAS trust-device cookies when relogging in
-        with self._open_session(load_cookies=True) as session:
-            landing = session.get(self.grade_index_url)
-            final_url = landing.url
-            html = landing.text
-
-            if not _is_login_url(final_url) and "jwapp/sys/cjcx" in final_url:
-                self._cookie_store.save(session.export_cookies())
+        # Keep CAS trust/TGC cookies (`login.xjtu.edu.cn` / `org.xjtu.edu.cn`) while dropping stale ehall app cookies
+        with self._open_session(
+            load_cookies=True,
+            allowed_domains=("login.xjtu.edu.cn", "org.xjtu.edu.cn"),
+        ) as session:
+            final_url, html, target_form = self._fetch_cas_login_page(session)
+            if target_form is None and html == "":
+                # Completed cleanly via existing CAS SSO
                 return
 
             if _detect_captcha_or_mfa_html(html):
@@ -322,13 +367,6 @@ class HttpEhallFetcher(GradeFetcher):
                     html=html[:12000],
                 )
 
-            extractor = _FormExtractor()
-            extractor.feed(html)
-            # Prefer `#fm1` (passwordLogin form on login.xjtu.edu.cn/cas/login)
-            target_form = next(
-                (f for f in extractor.forms if f["id"] == "fm1"),
-                next((f for f in extractor.forms if "execution" in f["inputs"]), None),
-            )
             if target_form is None:
                 raise AuthenticationError(
                     "HTTP 登录页未发现密码登录表单（#fm1），将交由无头 Playwright 兜底。",
@@ -384,21 +422,14 @@ class HttpEhallFetcher(GradeFetcher):
             raise AuthenticationError("缺少 XJTU_USERNAME 或 XJTU_PASSWORD，无法登录。")
 
         fp_visitor_id = self._cookie_store.get_or_create_fp_visitor_id()
-        with self._open_session(load_cookies=True) as session:
-            landing = session.get(self.grade_index_url)
-            final_url = landing.url
-            html = landing.text
+        with self._open_session(
+            load_cookies=True,
+            allowed_domains=("login.xjtu.edu.cn", "org.xjtu.edu.cn"),
+        ) as session:
+            final_url, html, target_form = self._fetch_cas_login_page(session)
+            if target_form is None and html == "":
+                return {"completed": True, "message": "现有 CAS 会话仍有效，已自动续期无需重新验证。"}
 
-            if not _is_login_url(final_url) and "jwapp/sys/cjcx" in final_url:
-                self._cookie_store.save(session.export_cookies())
-                return {"completed": True, "message": "现有会话仍有效，无需重新验证。"}
-
-            extractor = _FormExtractor()
-            extractor.feed(html)
-            target_form = next(
-                (f for f in extractor.forms if f["id"] == "fm1"),
-                next((f for f in extractor.forms if "execution" in f["inputs"]), None),
-            )
             if target_form is None:
                 raise AuthenticationError("登录页未发现 #fm1 密码表单。", url=final_url, html=html[:8000])
 
